@@ -1,18 +1,6 @@
 
 A camera that notices a fall and tells your family. Built for older people who live alone. The system watches a webcam feed, spots when someone goes down, and emails a caregiver a photo of the moment as an alert.
 
-
----
-title: FallWatch
-emoji: 🚨
-colorFrom: blue
-colorTo: green
-sdk: streamlit
-sdk_version: 1.39.0
-app_file: app.py
-pinned: false
----
-
 # FallWatch (Streamlit version)
 
 Your `main.py` logic (tracker, box-ratio fall rules, email cooldown; email now sends through Resend) running as a web app. Python runs on the server; the visitor's browser only sends the camera video.
