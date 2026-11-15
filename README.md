@@ -1,3 +1,7 @@
+
+A camera that notices a fall and tells your family. Built for older people who live alone. The system watches a webcam feed, spots when someone goes down, and emails a caregiver a photo of the moment as an alert.
+
+
 ---
 title: FallWatch
 emoji: 🚨
