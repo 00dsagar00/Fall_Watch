@@ -1,0 +1,10 @@
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch
+torchvision
+ultralytics
+cvzone
+opencv-python
+numpy
+av
+streamlit-webrtc
+requests
