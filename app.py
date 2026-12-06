@@ -38,7 +38,8 @@ FALL_CONFIRMATION_THRESHOLD = 1
 TIME_WINDOW = 1.5
 EMAIL_COOLDOWN = 60
 SAMPLE_VIDEO = "fall.mp4"
-IMGSZ = 640       # sample video model size (lower is faster)
+IMGSZ = 416       # sample video model size (lower is faster)
+VIDEO_STRIDE = 3  # sample clip: analyse every 3rd frame (about 8 per second of video)
 LIVE_IMGSZ = 416  # live camera model size: smaller keeps the picture close to real time
 
 
@@ -65,7 +66,8 @@ RTC = {"iceServers": ICE}
 
 # ---- Person tracking (from main.py) ----
 class PersonTracker:
-    def __init__(self, max_history=30):
+    def __init__(self, max_history=30, clock=None):
+        self.clock = clock or time.time
         self.persons = {}
         self.max_history = max_history
         self.next_id = 0
@@ -73,8 +75,8 @@ class PersonTracker:
 
     def _new(self, box, conf, cx, cy):
         self.persons[self.next_id] = {
-            'positions': [(cx, cy, time.time())], 'boxes': [(box, conf)],
-            'fall_confirmation': 0, 'last_seen': time.time()}
+            'positions': [(cx, cy, self.clock())], 'boxes': [(box, conf)],
+            'fall_confirmation': 0, 'last_seen': self.clock()}
         self.next_id += 1
 
     def update(self, detections, fps=None):
@@ -95,7 +97,7 @@ class PersonTracker:
             for pid, data in self.persons.items():
                 if pid in matched_ids:
                     continue
-                if time.time() - data['last_seen'] > 2.0:
+                if self.clock() - data['last_seen'] > 2.0:
                     continue
                 lx, ly, _ = data['positions'][-1]
                 dist = math.sqrt((cx - lx) ** 2 + (cy - ly) ** 2)
@@ -103,9 +105,9 @@ class PersonTracker:
                     min_dist, best_id = dist, pid
             if best_id is not None:
                 p = self.persons[best_id]
-                p['positions'].append((cx, cy, time.time()))
+                p['positions'].append((cx, cy, self.clock()))
                 p['boxes'].append((box, conf))
-                p['last_seen'] = time.time()
+                p['last_seen'] = self.clock()
                 if len(p['positions']) > self.max_history:
                     p['positions'].pop(0)
                 if len(p['boxes']) > self.max_history:
@@ -118,7 +120,7 @@ class PersonTracker:
             self._new(box, conf, cx, cy)
 
         for pid in list(self.persons.keys()):
-            if time.time() - self.persons[pid]['last_seen'] > 5.0:
+            if self.clock() - self.persons[pid]['last_seen'] > 5.0:
                 self.fallen_persons.discard(pid)
                 del self.persons[pid]
 
@@ -133,8 +135,8 @@ class PersonTracker:
             aspect_ratio = (x2 - x1) / max(1, y2 - y1)
 
             positions = data['positions']
-            times = [p[2] for p in positions[-5:] if time.time() - p[2] < win]
-            y_positions = [p[1] for p in positions[-5:] if time.time() - p[2] < win]
+            times = [p[2] for p in positions[-5:] if self.clock() - p[2] < win]
+            y_positions = [p[1] for p in positions[-5:] if self.clock() - p[2] < win]
 
             aspect_ratio_check = aspect_ratio > ASPECT_RATIO_THRESHOLD
             movement_check = False
@@ -154,6 +156,10 @@ class PersonTracker:
             else:
                 data['fall_confirmation'] = max(0, data['fall_confirmation'] - 1)
         return newly_fallen, list(self.fallen_persons)
+
+    def active_count(self):
+        """People seen in the last second (not stale tracks waiting to expire)."""
+        return sum(1 for d in self.persons.values() if self.clock() - d['last_seen'] <= 1.0)
 
 
 # ---- Email (Resend API, key comes from secrets) ----
@@ -226,7 +232,7 @@ def send_email(to_email, mail, events, frame=None):
 # ---- Drawing (from main.py) ----
 def draw_fall_detection_ui(frame, tracker, fallen_ids, video_mode):
     for pid, data in tracker.persons.items():
-        if time.time() - data['last_seen'] > 1.0:
+        if tracker.clock() - data['last_seen'] > 1.0:
             continue
         (x1, y1, x2, y2), conf = data['boxes'][-1]
         width, height = x2 - x1, y2 - y1
@@ -251,7 +257,7 @@ def draw_fall_detection_ui(frame, tracker, fallen_ids, video_mode):
         size = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, 1.5, 3)[0]
         cv2.putText(frame, text, ((frame.shape[1] - size[0]) // 2, 80),
                     cv2.FONT_HERSHEY_SIMPLEX, 1.5, (0, 0, 255), 3)
-    cvzone.putTextRect(frame, f"People tracked: {len(tracker.persons)}", [20, 40], scale=1.2, thickness=2)
+    cvzone.putTextRect(frame, f"People tracked: {tracker.active_count()}", [20, 40], scale=1.2, thickness=2)
     cvzone.putTextRect(frame, "VIDEO MODE" if video_mode else "LIVE MODE",
                        [frame.shape[1] - 200, 40], scale=1.2, thickness=2)
     return frame
@@ -265,12 +271,22 @@ class FallEngine:
         self.settings, self.events, self.video_mode = settings, events, video_mode
         self.fps = 0.0
         self._last_call = 0.0
+        self.vt = 0.0  # video time in seconds (sample clip only)
         self.reset()
 
+    def _clock(self):
+        return self.vt if self.video_mode else time.time()
+
     def reset(self):
-        self.tracker = PersonTracker()
+        self.tracker = PersonTracker(clock=self._clock)
         self.email_sent = False
         self.last_email_time = 0
+        self.fallen_ids = []
+
+    def new_round(self):
+        """Sample clip started over: forget old tracks so they don't show up as extra people."""
+        self.tracker = PersonTracker(clock=self._clock)
+        self.email_sent = False
         self.fallen_ids = []
 
     def notify(self, frame):
@@ -282,7 +298,9 @@ class FallEngine:
             self.last_email_time = time.time()
         return ok
 
-    def process(self, frame):
+    def process(self, frame, vt=None):
+        if vt is not None:
+            self.vt = vt
         now = time.time()
         if self._last_call:
             inst = 1 / max(1e-3, now - self._last_call)
@@ -298,8 +316,10 @@ class FallEngine:
                 if int(box.cls[0]) == 0 and confidence * 100 > CONFIDENCE_THRESHOLD:
                     detections.append(((x1, y1, x2, y2), confidence))
 
-        self.tracker.update(detections, self.fps)
-        newly, self.fallen_ids = self.tracker.detect_falls(self.fps)
+        # Sample clip: motion is measured in video time, so a slow server can't hide the fall
+        tfps = None if self.video_mode else self.fps
+        self.tracker.update(detections, tfps)
+        newly, self.fallen_ids = self.tracker.detect_falls(tfps)
         if newly and not self.email_sent:
             log(self.events, "Fall detected")
             self.email_sent = self.notify(frame)
@@ -483,7 +503,7 @@ def render(engine):
         f"{'FALL DETECTED' if fell else 'Watching…'}</div>", unsafe_allow_html=True)
     stats_ph.markdown(
         f"<div class='row'><span>Mode</span><b>{'Sample video' if engine.video_mode else 'Live camera'}</b></div>"
-        f"<div class='row'><span>People tracked</span><b>{len(engine.tracker.persons)}</b></div>"
+        f"<div class='row'><span>People tracked</span><b>{engine.tracker.active_count()}</b></div>"
         f"<div class='row'><span>Speed</span><b>{engine.fps:.1f} fps</b></div>", unsafe_allow_html=True)
     render_log()
 
@@ -515,20 +535,22 @@ with media:
             st.stop()
         engine = FallEngine(model, lock, MAIL, settings, events, True)
         vfps = cap.get(cv2.CAP_PROP_FPS) or 30
-        t_start, last_ui = time.time(), 0.0
+        last_ui, idx = 0.0, 0
         while True:
-            # Skip frames the model couldn't keep up with, so the video plays in real time
-            behind = int((time.time() - t_start) * vfps) - int(cap.get(cv2.CAP_PROP_POS_FRAMES)) - 1
-            for _ in range(max(0, behind)):
-                cap.grab()
+            # Analyse the clip in order. The server's speed only changes how fast it plays,
+            # never whether the fall is seen, because motion is timed by the video itself.
             ret, frame = cap.read()
             if not ret:
                 cap.set(cv2.CAP_PROP_POS_FRAMES, 0)  # restart video, like main.py
-                t_start = time.time()
+                idx = 0
+                engine.new_round()
                 continue
             frame = cv2.resize(frame, (980, 740))
-            out = engine.process(frame)
+            out = engine.process(frame, vt=idx / vfps)
             show_frame(frame_ph, out)
             if time.time() - last_ui > 0.5:
                 render(engine)
                 last_ui = time.time()
+            for _ in range(VIDEO_STRIDE - 1):
+                cap.grab()
+            idx += VIDEO_STRIDE
