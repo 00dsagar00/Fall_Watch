@@ -38,7 +38,8 @@ FALL_CONFIRMATION_THRESHOLD = 1
 TIME_WINDOW = 1.5
 EMAIL_COOLDOWN = 60
 SAMPLE_VIDEO = "fall.mp4"
-IMGSZ = 640  # lower (e.g. 480) is faster
+IMGSZ = 640       # sample video model size (lower is faster)
+LIVE_IMGSZ = 416  # live camera model size: smaller keeps the picture close to real time
 
 
 # ---- Secrets: set these in the host's secret settings, never in code ----
@@ -258,7 +259,8 @@ def draw_fall_detection_ui(frame, tracker, fallen_ids, video_mode):
 
 # ---- One engine per viewer: the detect_falls() loop body from main.py ----
 class FallEngine:
-    def __init__(self, model, lock, mail, settings, events, video_mode):
+    def __init__(self, model, lock, mail, settings, events, video_mode, imgsz=IMGSZ):
+        self.imgsz = imgsz
         self.model, self.lock, self.mail = model, lock, mail
         self.settings, self.events, self.video_mode = settings, events, video_mode
         self.fps = 0.0
@@ -287,7 +289,7 @@ class FallEngine:
             self.fps = inst if not self.fps else 0.8 * self.fps + 0.2 * inst
         self._last_call = now
         with self.lock:
-            results = self.model(frame, imgsz=IMGSZ, verbose=False)
+            results = self.model(frame, imgsz=self.imgsz, verbose=False)
         detections = []
         for info in results:
             for box in info.boxes:
@@ -312,9 +314,12 @@ class FallProcessor(VideoProcessorBase):
     def __init__(self, engine):
         self.engine = engine
 
-    def recv(self, frame):
+    def recv_queued(self, frames):
+        # If the server falls behind, frames pile up and the picture lags by many seconds.
+        # Process only the newest frame and drop the rest, so the video stays close to real time.
+        frame = frames[-1]
         img = cv2.resize(frame.to_ndarray(format="bgr24"), (980, 740))
-        return av.VideoFrame.from_ndarray(self.engine.process(img), format="bgr24")
+        return [av.VideoFrame.from_ndarray(self.engine.process(img), format="bgr24")]
 
 
 @st.cache_resource(show_spinner=False)
@@ -488,9 +493,10 @@ with media:
         ctx = webrtc_streamer(
             key="fallwatch",
             video_processor_factory=lambda: FallProcessor(
-                FallEngine(model, lock, MAIL, settings, events, False)),
+                FallEngine(model, lock, MAIL, settings, events, False, LIVE_IMGSZ)),
             rtc_configuration=RTC,
-            media_stream_constraints={"video": True, "audio": False},
+            media_stream_constraints={"video": {"width": {"ideal": 640}, "height": {"ideal": 480},
+                                                "frameRate": {"ideal": 15}}, "audio": False},
             async_processing=True)
         if reset and ctx.video_processor:
             ctx.video_processor.engine.reset()
